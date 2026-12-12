@@ -1,0 +1,46 @@
+designator,qty,value,package,note_en,note_hu
+P1,1,"2-pin pluggable terminal, 3.5 mm",DG250-3.5,"VIN input, 12-24 V DC from a DIN rail supply","VIN bemenet, 12-24V DC DIN sínes tápról"
+D1,1,SMAJ24A,SMA,"Input TVS, unipolar: overvoltage and reverse polarity protection","Bemeneti TVS, unipoláris: túlfeszültség és fordított polaritás elleni védelem"
+C1,1,220 µF,"Radial 8 mm, 3.5 mm pitch",VIN buffer (rated for VIN),VIN puffer (VIN-re méretezve)
+U1,1,MP1584EN module,Module,"Buck converter to VCC (3.3 V). The trimmer is replaced by fixed resistors: 8.2 k bottom, 47 k ∥ 56 k top. Check the output before fitting!","Kapcsolóüzemű táp a VCC-hez (3.3V). A trimmer helyén fix ellenállások: alul 8.2k, felül 47k ∥ 56k. Beültetés előtt ellenőrizni kell a kimenetet!"
+C2,1,22 µF,0805,VCC filtering,VCC szűrés
+C3,1,100 nF,0805,VCC decoupling,VCC hidegítés
+U2,1,ESP32-S3-WROOM-1-N4,Module,"Microcontroller, Wi-Fi and BLE (PCB antenna, keep the area under it clear)","Mikrokontroller, Wi-Fi és BLE (NYÁK antenna, alatta szabadon kell hagyni)"
+"R1, C4",2,10 k / 100 nF,0805,EN pull-up and reset delay,EN felhúzó és reset késleltetés
+R2,1,10 k,0805,BOOT (IO0) pull-up,BOOT (IO0) felhúzó
+J1,1,2-pin header,2.54 mm,RST: short to reset,RST: rövidzárral reset
+J2,1,2-pin header,2.54 mm,BOOT: short while resetting to enter the bootloader,BOOT: reset közben rövidre zárva bootloader mód
+J3,1,4-pin header,2.54 mm,"UART for flashing and logs: VCC, RXD, TXD, GND","UART égetéshez és loghoz: VCC, RXD, TXD, GND"
+"LD1, R3",2,Red LED / 2 k,0603 / 0805,"Status LED, IO8","Állapot LED, IO8"
+P2,1,"2-pin pluggable terminal, 5.08 mm",KF142R-5.08,230 V AC input (N and L),230V AC bemenet (N és L)
+R15,1,V275LA10P,"Varistor, 7.5 mm","Surge protection across L-N, before the main relay","Túlfeszültség védelem L-N között, a főrelé előtt"
+"RL1, RL2",2,Omron G2RL-24 (coil = VIN),G2RL,"RL1: watchdog main relay, breaks L and N of every 230 V output. RL2: fan, its two poles in series. Use the DC12 or DC24 coil to match VIN","RL1: watchdog főrelé, minden 230V-os kimenet L-jét és N-jét bontja. RL2: ventilátor, a két pólusa sorba kötve. A tekercs (DC12 / DC24) a VIN-hez kell illeszkedjen"
+"R4, C5",2,100 Ω / 1 µF,0805,Watchdog charge pump: couples the 10 kHz signal of IO12,Watchdog töltéspumpa: az IO12 10 kHz-es jelét csatolja
+D2,1,BAT54S,SOT-23,Watchdog charge pump rectifier,Watchdog töltéspumpa egyenirányító
+C6,1,22 µF,0805,Watchdog charge pump storage: if the signal stops it discharges and RL1 drops out,"Watchdog töltéspumpa tároló: ha a jel megáll, kisül és RL1 elenged"
+"R5, R6",2,1 k / 10 k,0805,Q1 base resistor and B-E pull-down,Q1 bázisellenállás és B-E lehúzó
+"Q1, Q2",2,BC817-40,SOT-23,"Relay drivers: RL1 (watchdog), RL2 (fan)","Relémeghajtók: RL1 (watchdog), RL2 (ventilátor)"
+"R7, R8",2,1 k / 10 k,0805,Q2 base resistor and B-E pull-down,Q2 bázisellenállás és B-E lehúzó
+"D3, D4",2,S1M,SMA,Flyback diodes of RL1 and RL2,RL1 és RL2 szabadonfutó diódái
+C9,1,100 nF X1,"Film, 15 mm pitch",Fan output snubber (with R16),Ventilátor kimenet snubber (R16-tal)
+R16,1,100 Ω 5%,Axial,Fan output snubber (with C9),Ventilátor kimenet snubber (C9-cel)
+"Q3, Q4, Q5",3,BC817-40,SOT-23,"Low-side drivers for external 12/24 V relays (OUT3-OUT5), e.g. the lamp relay","Low-side meghajtók külső 12/24V-os relékhez (OUT3-OUT5), pl. a lámpa reléje"
+"R9, R11, R13",3,1 k,0805,Q3-Q5 base resistors,Q3-Q5 bázisellenállások
+"R10, R12, R14",3,10 k,0805,Q3-Q5 B-E pull-downs,Q3-Q5 B-E lehúzók
+"D5, D6, D7",3,S1M,SMA,Flyback diodes for the external relays,Szabadonfutó diódák a külső relékhez
+P4,1,"4-pin pluggable terminal, 3.5 mm",DG250-3.5,"External relays: OUT3, OUT4, OUT5, V+ (VIN)","Külső relék: OUT3, OUT4, OUT5, V+ (VIN)"
+"Q6, Q8",2,BC817-40,SOT-23,Optotriac LED drivers (heating 1 and 2),Optotriak LED meghajtók (fűtés 1 és 2)
+"R20, R25",2,2.2 k,0805,Q6/Q8 base resistors,Q6/Q8 bázisellenállások
+"R21, R26",2,10 k,0805,Q6/Q8 B-E pull-downs,Q6/Q8 B-E lehúzók
+"R22, R27",2,82 Ω,0805,"Optotriac LED current, about 20-25 mA","Optotriak LED áram, kb. 20-25 mA"
+"U3, U4",2,MOC3041M,DIP-6 (wide),"Zero-cross optotriacs, isolate the 230 V side","Nullátmenet-kapcsolós optotriakok, leválasztják a 230V-os oldalt"
+"R23, R28",2,360 Ω,1206,Optotriac current limit (SW_L to MOC),Optotriak áramkorlát (SW_L → MOC)
+"R24, R29",2,360 Ω,1206,Triac gate-MT1 resistors,Triak gate-MT1 ellenállások
+"Q7, Q9",2,BT136S-800E,DPAK,"Heating triacs (TR1, TR2), MT2 on a shared copper area for cooling","Fűtés triakok (TR1, TR2), az MT2 közös rézfelületen hűl"
+P3,1,"5-pin pluggable terminal, 5.08 mm",KF142R-5.08,"230 V outputs: TR1, TR2 (heating), L2 (fan), SW_L, SW_N (switched by RL1)","230V-os kimenetek: TR1, TR2 (fűtés), L2 (ventilátor), SW_L, SW_N (RL1 kapcsolja)"
+"P5, P6",2,"3-pin pluggable terminal, 3.5 mm",DG250-3.5,"DS18B20 soil probes (OW1, OW2), 3-wire","DS18B20 talajszondák (OW1, OW2), 3 vezetékes"
+"R32, R35",2,100 Ω,1206,Probe supply series resistors (short-circuit protection),Szonda táp soros ellenállások (zárlatvédelem)
+"C7, C8",2,100 nF,0805,Probe supply decoupling,Szonda táp hidegítés
+"R31, R34",2,4.7 k,0805,1-Wire pull-ups,1-Wire felhúzók
+"R30, R33",2,100 Ω,0805,1-Wire series resistors towards the GPIO,1-Wire soros ellenállások a GPIO felé
+"D8, D9",2,PESD3V3S1UB,SOD-523,ESD protection of the probe data lines. The 5 V bidirectional PESD5V0S1BB (SOD-523) also fits,ESD védelem a szondák adatvonalán. Az 5V-os kétirányú PESD5V0S1BB (SOD-523) is jó

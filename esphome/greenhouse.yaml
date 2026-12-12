@@ -1,0 +1,577 @@
+# Uveghaz vezerlo (Greenhouse Control v1.0), ESP32-S3-WROOM-1-N4.
+# https://torkis.me/projects/greenhouse/
+# GPIO kiosztas a kapcsolasi rajz (SchDoc / PDF) szerint (a README is igy).
+#
+#   SW1 watchdog fokapcsolo RL1 : IO12  (10kHz LEDC -> toltespumpa)
+#   SW2 ventilator RL2          : IO11
+#   SW3 OUT3 kulso rele (lampa) : IO21
+#   SW4 OUT4 kulso rele         : IO14
+#   SW5 OUT5 kulso rele         : IO13
+#   SW6 futes 1 (TR1)           : IO10
+#   SW7 futes 2 (TR2)           : IO9
+#   OW1 / OW2 DS18B20           : IO39 / IO38
+#   LED LD1                     : IO8
+#
+# Kimenet-kezeles (output_manager interval):
+#   - a kimenetek csak "keresek" (globals / switch allapot), a GPIO-kat
+#     egyetlen helyen, a manager allitja;
+#   - ha barmelyik kimenet kell, elobb elindul a watchdog PWM (RL1 behuz),
+#     es csak ${main_on_delay_ms} ms utan kapcsolnak a kimenetek;
+#   - ha mar egyik sem kell, elobb a kimenetek mennek le, majd
+#     ${main_off_delay_ms} ms utan all le a watchdog PWM (RL1 elenged);
+#   - "Kimenetek engedelyezese" KI: minden kimenet le, majd RL1 elenged; a
+#     keresek (switch-ek, PID, ventilator) megmaradnak, visszakapcsolaskor
+#     csak a szukseges kimenetek indulnak (ugyanazzal a sorrenddel);
+#   - ha a futes az utolso ${heat_hold_ms} ms-ban kert aramot, az RL1 behuzva
+#     marad, hogy a slow_pwm ciklusai ne kapcsolgassak a forelet.
+
+substitutions:
+  device: espgreenhouse
+  name: espGreenhouse
+  # Xiaomi LYWSD03MMC, pvvx firmware, "Custom" advertising formatum
+  ble_thermo_mac: "A4:C1:38:00:00:00"   # a sajat homero MAC cime
+  main_on_delay_ms: "150"     # RL1 behuzas -> kimenet bekapcsolas
+  main_off_delay_ms: "150"    # kimenet kikapcsolas -> RL1 elengedes
+  fan_min_time_ms: "180000"   # ventilator minimum be/ki ido (3 perc)
+  thermo_stale_ms: "900000"   # BLE adat ennyi utan elavult (15 perc)
+  soil_max_temp: "35.0"       # talajhomerseklet felett a zona tiltva (a KSD301 45°C)
+  heat_period: 60s            # triakos futes slow_pwm periodus
+  heat_hold_ms: "120000"      # RL1 tartas az utolso futesi keres utan (2 periodus)
+
+esphome:
+  name: $device
+  friendly_name: $name
+  on_boot:
+    # Elso inditaskor (meg nincs mentett climate allapot) a PID HEAT modban
+    # indulna: ilyenkor mindket zona KI. Kesobb a mentett mod marad.
+    priority: -100
+    then:
+      - lambda: |-
+          if (id(climate_initialized)) return;
+          id(heat1_climate).make_call().set_mode(climate::CLIMATE_MODE_OFF).perform();
+          id(heat2_climate).make_call().set_mode(climate::CLIMATE_MODE_OFF).perform();
+          id(climate_initialized) = true;
+
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 4MB
+  variant: esp32s3
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+  # J3 UART csatlakozo (RXD0/TXD0), nem a nativ USB
+  hardware_uart: UART0
+
+api:
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s
+  ap:
+    ssid: "${device}-ap"
+    password: !secret ap_password
+
+captive_portal:
+
+status_led:
+  pin:
+    number: GPIO8   # LD1
+    inverted: false
+
+time:
+  - platform: homeassistant
+    id: ha_time
+    on_time_sync:
+      # Ujrainditas utan (az elso idoszinkronnal) a lampa felveszi az
+      # utemezes szerinti allapotot.
+      - lambda: |-
+          if (id(lamp_boot_synced)) return;
+          id(lamp_boot_synced) = true;
+          if (!id(lamp_schedule).state) return;
+          auto t = id(ha_time).now();
+          int now_m = t.hour * 60 + t.minute;
+          int on_m = id(lamp_on_time).hour * 60 + id(lamp_on_time).minute;
+          int off_m = id(lamp_off_time).hour * 60 + id(lamp_off_time).minute;
+          bool in_window = (on_m <= off_m) ? (now_m >= on_m && now_m < off_m)
+                                           : (now_m >= on_m || now_m < off_m);
+          if (in_window) id(lamp).turn_on(); else id(lamp).turn_off();
+    on_time:
+      - seconds: 0
+        then:
+          - lambda: |-
+              if (!id(lamp_schedule).state) return;
+              auto t = id(ha_time).now();
+              if (t.hour == id(lamp_on_time).hour && t.minute == id(lamp_on_time).minute)
+                id(lamp).turn_on();
+              else if (t.hour == id(lamp_off_time).hour && t.minute == id(lamp_off_time).minute)
+                id(lamp).turn_off();
+
+globals:
+  - id: heat1_req          # slow_pwm 1 kimenet kerese
+    type: bool
+    initial_value: "false"
+  - id: heat2_req          # slow_pwm 2 kimenet kerese
+    type: bool
+    initial_value: "false"
+  - id: fan_req            # ventilator kerese (fan_logic allitja)
+    type: bool
+    initial_value: "false"
+  - id: fan_changed_ms     # ventilator utolso allapotvaltasa
+    type: uint32_t
+    initial_value: "0"
+  - id: main_running       # watchdog PWM fut
+    type: bool
+    initial_value: "false"
+  - id: main_ready         # RL1 behuzott, a kimenetek kapcsolhatnak
+    type: bool
+    initial_value: "false"
+  - id: main_on_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: main_idle_ms       # mikortol nincs keres (0 = van keres)
+    type: uint32_t
+    initial_value: "0"
+  - id: thermo_last_ms     # utolso BLE homero adat ideje (0 = meg nem jott)
+    type: uint32_t
+    initial_value: "0"
+  - id: lamp_boot_synced
+    type: bool
+    initial_value: "false"
+  - id: heat_last_ms       # utolso tenyleges futesi keres (0 = meg nem volt)
+    type: uint32_t
+    initial_value: "0"
+  - id: climate_initialized  # flash-ben: az elso inditas mar lezajlott
+    type: bool
+    restore_value: true
+    initial_value: "false"
+
+# -----------------------------------------------------------------------------
+# Kimenetek
+# -----------------------------------------------------------------------------
+
+output:
+  - platform: ledc
+    id: wd_pwm
+    pin: GPIO12          # SW1 -> toltespumpa -> Q1 -> RL1
+    frequency: 10000Hz
+  - platform: gpio
+    id: out_fan
+    pin: GPIO11          # SW2 -> RL2
+  - platform: gpio
+    id: out_ext3
+    pin: GPIO21          # SW3 -> OUT3 (lampa)
+  - platform: gpio
+    id: out_ext4
+    pin: GPIO14          # SW4 -> OUT4
+  - platform: gpio
+    id: out_ext5
+    pin: GPIO13          # SW5 -> OUT5
+  - platform: gpio
+    id: out_heat1
+    pin: GPIO10          # SW6 -> MOC3041 -> TR1
+  - platform: gpio
+    id: out_heat2
+    pin: GPIO9           # SW7 -> MOC3041 -> TR2
+
+  # PID kimenetek: csak keresek, a GPIO-t az output_manager kapcsolja
+  - platform: slow_pwm
+    id: heat1_pwm
+    period: $heat_period
+    turn_on_action:
+      - lambda: id(heat1_req) = true;
+    turn_off_action:
+      - lambda: id(heat1_req) = false;
+  - platform: slow_pwm
+    id: heat2_pwm
+    period: $heat_period
+    turn_on_action:
+      - lambda: id(heat2_req) = true;
+    turn_off_action:
+      - lambda: id(heat2_req) = false;
+
+interval:
+  - interval: 50ms
+    id: output_manager
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+
+          // Futesi zona akkor futhet, ha van ervenyes, nem tul magas talajhomerseklet
+          const float s1 = id(soil1_temp).state, s2 = id(soil2_temp).state;
+          const bool z1_ok = !std::isnan(s1) && s1 < ${soil_max_temp};
+          const bool z2_ok = !std::isnan(s2) && s2 < ${soil_max_temp};
+
+          const bool en = id(outputs_enable).state;
+          const bool want_fan = en && id(fan_req);
+          const bool want_e3 = en && id(lamp).state;
+          const bool want_e4 = en && id(ext4).state;
+          const bool want_e5 = en && id(ext5).state;
+          const bool want_h1 = en && id(heat1_req) && z1_ok;
+          const bool want_h2 = en && id(heat2_req) && z2_ok;
+          if (!en) id(heat_last_ms) = 0;   // tiltaskor nincs futes miatti tartas
+
+          // RL1 tartasa: barmely kimenet, vagy nemreg volt futesi keres
+          if (want_h1 || want_h2) id(heat_last_ms) = now | 1;
+          const bool heat_hold = id(heat_last_ms) != 0 &&
+              now - id(heat_last_ms) < ${heat_hold_ms};
+          const bool hold =
+              want_fan || want_e3 || want_e4 || want_e5 || heat_hold;
+
+          if (hold) {
+            id(main_idle_ms) = 0;
+            if (!id(main_running)) {
+              id(wd_pwm).set_level(0.5f);
+              id(main_running) = true;
+              id(main_on_ms) = now;
+            }
+            if (!id(main_ready) && now - id(main_on_ms) >= ${main_on_delay_ms})
+              id(main_ready) = true;
+          }
+
+          const bool rdy = id(main_ready);
+          id(out_fan).set_state(rdy && want_fan);
+          id(out_ext3).set_state(rdy && want_e3);
+          id(out_ext4).set_state(rdy && want_e4);
+          id(out_ext5).set_state(rdy && want_e5);
+          id(out_heat1).set_state(rdy && want_h1);
+          id(out_heat2).set_state(rdy && want_h2);
+
+          // Kikapcsolas: a kimenetek mar lent vannak, kis varakozas utan RL1 el
+          if (!hold && id(main_running)) {
+            if (id(main_idle_ms) == 0) {
+              id(main_idle_ms) = now | 1;   // 0 = "nincs idozites"
+            } else if (now - id(main_idle_ms) >= ${main_off_delay_ms}) {
+              id(wd_pwm).set_level(0.0f);
+              id(main_running) = false;
+              id(main_ready) = false;
+              id(main_idle_ms) = 0;
+            }
+          }
+
+  # Ventilator logika: periodikusan is (homero elavulas, minimum ido lejarta)
+  - interval: 5s
+    id: fan_logic
+    then:
+      - script.execute: fan_eval
+
+# -----------------------------------------------------------------------------
+# Kezelofelulet
+# -----------------------------------------------------------------------------
+
+script:
+  # Ventilator dontes; azonnal fut mod/kuszob valtozaskor es uj homero adatnal is
+  - id: fan_eval
+    mode: queued
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+          const bool cur = id(fan_req);
+          const float t = id(air_temp).state;
+          const bool stale = id(thermo_last_ms) == 0
+              ? now > ${thermo_stale_ms}
+              : now - id(thermo_last_ms) > ${thermo_stale_ms};
+
+          bool want = cur;
+          bool manual = true;
+          auto mode = id(fan_mode).active_index();
+          if (!mode.has_value() || *mode == 0) {          // Ki
+            want = false;
+          } else if (*mode == 1) {                        // Be
+            want = true;
+          } else {                                        // Automatikus
+            manual = false;
+            if (stale || std::isnan(t)) {
+              want = true;   // nincs homero adat: nyaron inkabb menjen
+            } else if (t >= id(fan_on_temp).state) {
+              want = true;
+            } else if (t <= id(fan_on_temp).state - id(fan_hyst).state) {
+              want = false;
+            }
+          }
+
+          if (want == cur) return;
+          // minimum be/ki ido csak automatikus modban; kezi Be/Ki azonnal kapcsol
+          if (!manual && id(fan_changed_ms) != 0 &&
+              now - id(fan_changed_ms) < ${fan_min_time_ms})
+            return;
+          id(fan_req) = want;
+          id(fan_changed_ms) = now | 1;
+          ESP_LOGI("fan", "Ventilator %s (T=%.1f, elavult=%d)", want ? "BE" : "KI", t, stale);
+
+
+switch:
+  - platform: restart
+    name: "Restart"
+
+  # Fokapcsolo: KI = minden kimenet le, RL1 elenged. A keresek megmaradnak.
+  - platform: template
+    id: outputs_enable
+    name: "Kimenetek engedélyezése"
+    icon: mdi:power
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+  # Kerelmek: az allapotot az output_manager valtja GPIO-ra
+  - platform: template
+    id: lamp
+    name: "Lámpa"
+    icon: mdi:lightbulb-on
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+  - platform: template
+    id: ext4
+    name: "Külső relé 4"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+  - platform: template
+    id: ext5
+    name: "Külső relé 5"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+  - platform: template
+    id: lamp_schedule
+    name: "Lámpa ütemezés"
+    icon: mdi:calendar-clock
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    entity_category: config
+
+select:
+  - platform: template
+    id: fan_mode
+    name: "Ventilátor mód"
+    icon: mdi:fan
+    options:
+      - "Ki"
+      - "Be"
+      - "Automatikus"
+    initial_option: "Ki"
+    optimistic: true
+    restore_value: true
+    on_value:
+      - script.execute: fan_eval
+
+number:
+  - platform: template
+    id: fan_on_temp
+    name: "Ventilátor bekapcsolási hőmérséklet"
+    unit_of_measurement: "°C"
+    min_value: 15
+    max_value: 45
+    step: 0.5
+    initial_value: 28
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:
+      - script.execute: fan_eval
+  - platform: template
+    id: fan_hyst
+    name: "Ventilátor hiszterézis"
+    unit_of_measurement: "°C"
+    min_value: 0.5
+    max_value: 10
+    step: 0.5
+    initial_value: 2
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:
+      - script.execute: fan_eval
+
+datetime:
+  - platform: template
+    id: lamp_on_time
+    type: time
+    name: "Lámpa bekapcsolás"
+    optimistic: true
+    initial_value: "18:00:00"
+    restore_value: true
+    entity_category: config
+  - platform: template
+    id: lamp_off_time
+    type: time
+    name: "Lámpa kikapcsolás"
+    optimistic: true
+    initial_value: "06:00:00"
+    restore_value: true
+    entity_category: config
+
+button:
+  - platform: template
+    name: "Fűtés 1 PID autotune"
+    entity_category: config
+    on_press:
+      - climate.pid.autotune: heat1_climate
+  - platform: template
+    name: "Fűtés 2 PID autotune"
+    entity_category: config
+    on_press:
+      - climate.pid.autotune: heat2_climate
+
+climate:
+  - platform: pid
+    id: heat1_climate
+    name: "Fűtés 1"
+    sensor: soil1_temp
+    default_target_temperature: 22°C
+    heat_output: heat1_pwm
+    visual:
+      min_temperature: 10°C
+      max_temperature: 30°C
+      temperature_step: 0.5°C
+    # kiindulas az eplanter hangolasabol, autotune ajanlott
+    control_parameters:
+      kp: 0.49460
+      ki: 0.00487
+      kd: 12.56301
+      output_averaging_samples: 5
+      derivative_averaging_samples: 5
+    deadband_parameters:
+      threshold_high: 0.5°C
+      threshold_low: -0.5°C
+  - platform: pid
+    id: heat2_climate
+    name: "Fűtés 2"
+    sensor: soil2_temp
+    default_target_temperature: 22°C
+    heat_output: heat2_pwm
+    visual:
+      min_temperature: 10°C
+      max_temperature: 30°C
+      temperature_step: 0.5°C
+    control_parameters:
+      kp: 0.49460
+      ki: 0.00487
+      kd: 12.56301
+      output_averaging_samples: 5
+      derivative_averaging_samples: 5
+    deadband_parameters:
+      threshold_high: 0.5°C
+      threshold_low: -0.5°C
+
+# -----------------------------------------------------------------------------
+# Szenzorok
+# -----------------------------------------------------------------------------
+
+one_wire:
+  - platform: gpio
+    id: ow1
+    pin: GPIO39   # OW1 (P5)
+  - platform: gpio
+    id: ow2
+    pin: GPIO38   # OW2 (P6)
+
+esp32_ble_tracker:
+  scan_parameters:
+    active: false
+
+sensor:
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    update_interval: 60s
+  - platform: uptime
+    name: "Uptime"
+    unit_of_measurement: h
+    accuracy_decimals: 0
+    filters:
+      - lambda: return int((x + 1800.0) / 3600.0);
+
+  # Talajhomerseklet: egy szonda buszonkent, ezert nem kell cim.
+  # 85°C (bekapcsolasi ertek) -> NaN; 3 perc adat nelkul -> NaN.
+  # NaN eseten a PID 0-t ad, az output_manager pedig tiltja a zonat.
+  - platform: dallas_temp
+    one_wire_id: ow1
+    id: soil1_temp
+    name: "Talajhőmérséklet 1"
+    update_interval: 30s
+    filters:
+      - lambda: |-
+          if (x > 84.9f && x < 85.1f) return NAN;
+          return x;
+      - timeout: 3min
+  - platform: dallas_temp
+    one_wire_id: ow2
+    id: soil2_temp
+    name: "Talajhőmérséklet 2"
+    update_interval: 30s
+    filters:
+      - lambda: |-
+          if (x > 84.9f && x < 85.1f) return NAN;
+          return x;
+      - timeout: 3min
+
+  - platform: pvvx_mithermometer
+    mac_address: ${ble_thermo_mac}
+    temperature:
+      id: air_temp
+      name: "Levegő hőmérséklet"
+      on_value:
+        - lambda: id(thermo_last_ms) = millis() | 1;
+        - script.execute: fan_eval
+    humidity:
+      name: "Levegő páratartalom"
+    battery_level:
+      name: "Hőmérő akku"
+    battery_voltage:
+      name: "Hőmérő akku feszültség"
+    signal_strength:
+      name: "Hőmérő jelerősség"
+
+binary_sensor:
+  - platform: template
+    name: "Főrelé"
+    icon: mdi:electric-switch
+    entity_category: diagnostic
+    lambda: return id(main_ready);
+  - platform: template
+    name: "Ventilátor"
+    icon: mdi:fan
+    lambda: return id(main_ready) && id(fan_req);
+  - platform: template
+    name: "Fűtés 1 aktív"
+    icon: mdi:heating-coil
+    lambda: |-
+      const float s = id(soil1_temp).state;
+      return id(main_ready) && id(heat1_req) && !std::isnan(s) && s < ${soil_max_temp};
+  - platform: template
+    name: "Fűtés 2 aktív"
+    icon: mdi:heating-coil
+    lambda: |-
+      const float s = id(soil2_temp).state;
+      return id(main_ready) && id(heat2_req) && !std::isnan(s) && s < ${soil_max_temp};
+  - platform: template
+    name: "Fűtés 1 hiba"
+    device_class: problem
+    lambda: |-
+      const float s = id(soil1_temp).state;
+      return id(heat1_climate).mode != climate::CLIMATE_MODE_OFF &&
+             (std::isnan(s) || s >= ${soil_max_temp});
+  - platform: template
+    name: "Fűtés 2 hiba"
+    device_class: problem
+    lambda: |-
+      const float s = id(soil2_temp).state;
+      return id(heat2_climate).mode != climate::CLIMATE_MODE_OFF &&
+             (std::isnan(s) || s >= ${soil_max_temp});
+  - platform: template
+    name: "Hőmérő adat elavult"
+    device_class: problem
+    lambda: |-
+      const uint32_t now = millis();
+      return id(thermo_last_ms) == 0 ? now > ${thermo_stale_ms}
+                                     : now - id(thermo_last_ms) > ${thermo_stale_ms};
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      name: "IP"
+    mac_address:
+      name: "MAC"
